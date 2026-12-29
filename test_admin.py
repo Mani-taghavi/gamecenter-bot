@@ -11,9 +11,9 @@ class T(unittest.TestCase):
         tz = ZoneInfo("Asia/Tehran")
         now = datetime(2026, 12, 28, 12, 0, tzinfo=tz)
         game = db.execute("SELECT id FROM games WHERE name='FC 27'").fetchone()[0]
-        e.book(db, 1, 1, [game], date(2026, 12, 29), datetime(2026, 12, 29, 18, tzinfo=tz), 60, now)
+        e.book(db, 1, 1, [game], date(2026, 12, 29), datetime(2026, 12, 29, 18, tzinfo=tz), 60, "in_person", now)
         customer = []
-        a = admin.Admin(db, lambda *x, **k: None, lambda m, **k: customer.append(k), [9], lambda: now)
+        a = admin.Admin(db, lambda *x, **k: None, lambda m, **k: customer.append(k), [9], None, lambda: now)
         def send(who, text=None, data=None):
             msg = {"chat": {"type": "private"}, "from": {"id": who}, "text": text}
             a.handle({"callback_query": {"id": "q", "data": data, "from": {"id": who}, "message": msg}} if data else {"message": msg})

@@ -16,8 +16,8 @@ class T(unittest.TestCase):
         self.game = self.db.execute("SELECT id FROM games WHERE name='FC 27'").fetchone()[0]
 
     def test_two_hours_blocks_then_cancel_frees(self):
-        for _ in range(2):
-            rid = e.book(self.db, 1, 1, [self.game], DAY, at(14), 120, NOW)
+        for method in ("in_person", "bank_transfer"):
+            rid = e.book(self.db, 1, 1, [self.game], DAY, at(14), 120, method, NOW)
             for minutes in (60, 90, 120, 180):
                 for start in e.slots(self.db, 1, DAY, minutes, NOW):
                     self.assertTrue(start >= at(16) or start + timedelta(minutes=minutes) <= at(14))
@@ -37,7 +37,7 @@ class T(unittest.TestCase):
         b.message(111, {"text": "رزرو تایم"})
         for data in (f"g:{self.game}", "gok", "c:1", "n:2", "d:2026-12-29", "m:120"):
             b.click(111, data); self.assertEqual(len(open_), 1)
-        b.click(111, "t:2026-12-29T14:00:00+03:30"); b.click(111, "book:")
+        b.click(111, "t:2026-12-29T14:00:00+03:30"); b.click(111, "pay:in_person")
         self.assertEqual(open_, set())
 
 if __name__ == "__main__": unittest.main()

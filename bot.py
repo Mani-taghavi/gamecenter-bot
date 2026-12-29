@@ -1,5 +1,5 @@
 """Telegram bot (long polling, standard library only). Env: BOT_TOKEN, ADMIN_IDS, DB_PATH."""
-import json, os, time, urllib.request
+import json, os, time, urllib.request, uuid
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 from core import engine as e
@@ -25,10 +25,10 @@ def keys(buttons, width=2):
     return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows]}
 
 class Bot:
-    def __init__(self, db, api, admins, clock=None, admin_api=None):
+    def __init__(self, db, api, admins, clock=None, admin_api=None, relay=None):
         self.db, self.api, self.admins, self.flow = db, api, set(admins), {}
         self.menus = {}  # chat -> message id of the one open selection menu
-        self.admin_api = admin_api or api
+        self.admin_api, self.relay = admin_api or api, relay
         self.clock = clock or (lambda: datetime.now(ZoneInfo(e.setting(db, "timezone"))))
 
     def say(self, chat, text, markup=None):
@@ -45,6 +45,11 @@ class Bot:
 
     def one(self, sql, *args):
         return self.db.execute(sql, args).fetchone()
+
+    def waiting(self, uid):
+        """The reservation this user still owes a receipt for."""
+        return self.one("""SELECT * FROM reservations WHERE user_id=? AND method='bank_transfer' AND status='pending'
+            AND payment_status IN ('unpaid','rejected') AND hold_until>? ORDER BY id DESC""", uid, e.stamp(self.clock()))
 
     def handle(self, update):
         q = update.get("callback_query")
@@ -83,6 +88,8 @@ class Bot:
                 DO UPDATE SET full_name=excluded.full_name, phone=excluded.phone""", (tid, f["name"], number))
             f.clear()
             return self.say(tid, "ثبت شد.", MENU)
+        if m.get("photo") or m.get("document"):
+            return self.receipt(tid, user, m)
         if text == "رزرو تایم":
             f.clear(); f["games"] = set()
             return self.say(tid, "چه بازی‌هایی می‌خوای بازی کنی؟", self.games(f))
@@ -108,11 +115,13 @@ class Bot:
         names = "، ".join(x[0] for x in self.db.execute("SELECT game_name FROM reservation_games WHERE reservation_id=?", (r["id"],)))
         expired = r["status"] == "pending" and r["hold_until"] and r["hold_until"] <= e.stamp(self.clock())
         return (f"{r['code']}\n{jalali(date.fromisoformat(r['operating_day']))} | {a:%H:%M} تا {b:%H:%M}\n"
-                f"کنسول {r['console_id']} | دسته: {r['controllers']}\n{names}\n"
-                f"پرداخت حضوری: {PAY[r['payment_status']]} | وضعیت: {'منقضی' if expired else STATE[r['status']]}")
+                f"کنسول {r['console_id']} | دسته: {r['controllers']}\n{names}\n{r['total_price']:,} تومان\n"
+                f"پرداخت: {PAY[r['payment_status']]} | وضعیت: {'منقضی' if expired else STATE[r['status']]}")
 
     def click(self, tid, data):
         key, _, value = data.partition(":")
+        if key in ("ok", "no"):
+            return self.decide(tid, int(value), key == "ok")
         user = self.one("SELECT * FROM users WHERE telegram_id=?", tid)
         if key == "cx":
             return self.say(tid, "این رزرو لغو شود؟", keys([("بله، لغو شود", f"cy:{int(value)}"), ("خیر", "keep:")], 1))
@@ -122,7 +131,7 @@ class Bot:
             r = e.cancel_own(self.db, int(value), user["id"], self.clock())
             self.close_menu(tid)
             self.say(tid, f"رزرو {r['code']} لغو شد.", MENU)
-            note = "\nمبلغ پرداخت شده بود؛ بازپرداخت را بررسی کنید." if r["payment_status"] == "paid" else ""
+            note = "\nمبلغ پرداخت شده بود؛ بازپرداخت را بررسی کنید." if r["payment_status"] in ("paid", "awaiting_verification") else ""
             for a in self.admins:
                 self.admin_api("sendMessage", chat_id=a, text=f"لغو توسط مشتری\n{user['full_name']} {user['phone']}\n{self.describe(r)}{note}")
             return
@@ -138,7 +147,7 @@ class Bot:
         if key == "c":
             f["console"] = int(value)
             top = int(e.setting(self.db, "max_controllers"))
-            return self.say(tid, "چند دسته؟", keys([(f"{n} دسته", f"n:{n}") for n in range(1, top + 1)], 1))
+            return self.say(tid, "چند دسته؟", keys([(f"{n} دسته - ساعتی {e.rate(self.db, f['console'], n):,}", f"n:{n}") for n in range(1, top + 1)], 1))
         if key == "n":
             f["n"] = int(value)
             last = int(e.setting(self.db, "max_advance_days"))
@@ -156,21 +165,57 @@ class Bot:
             return self.say(tid, "ساعت شروع:", keys([(label(t), f"t:{t.isoformat()}") for t in free], 3))
         if key == "t":
             f["start"] = datetime.fromisoformat(value)
+            price = round(e.rate(self.db, f["console"], f["n"]) * f["minutes"] / 60)
             end = f["start"] + timedelta(minutes=f["minutes"])
             names = "، ".join(self.one("SELECT name FROM games WHERE id=?", g)[0] for g in f["games"])
             return self.say(tid, f"{user['full_name']} - {user['phone']}\n{names}\nکنسول {f['console']} | دسته: {f['n']}\n"
-                f"{jalali(f['day'])} | {f['start']:%H:%M} تا {end:%H:%M}\nپرداخت: حضوری",
-                keys([("ثبت رزرو (پرداخت حضوری)", "book:"), ("ویرایش رزرو", "edit")], 1))
+                f"{jalali(f['day'])} | {f['start']:%H:%M} تا {end:%H:%M}\nمبلغ کل: {price:,} تومان",
+                keys([("کارت به کارت", "pay:bank_transfer"), ("پرداخت حضوری", "pay:in_person"), ("ویرایش رزرو", "edit")], 1))
         if key == "edit":
             return self.say(tid, "بازی‌ها را تغییر دهید:", self.games(f))
-        if key == "book":
-            rid = e.book(self.db, user["id"], f["console"], f["games"], f["day"], f["start"], f["minutes"], now, f["n"])
+        if key == "pay" and value in ("bank_transfer", "in_person"):
+            if value == "bank_transfer" and self.waiting(user["id"]):
+                raise e.BookingError("اول رسید رزرو قبلی را بفرستید.")
+            if value == "bank_transfer" and not (e.setting(self.db, "card_number") and e.setting(self.db, "card_name")):
+                raise e.BookingError("پرداخت کارت به کارت فعلاً فعال نیست. پرداخت حضوری را انتخاب کنید.")
+            rid = e.book(self.db, user["id"], f["console"], f["games"], f["day"], f["start"], f["minutes"], value, now, f["n"])
             del self.flow[tid]
             self.close_menu(tid)
             r = self.one("SELECT * FROM reservations WHERE id=?", rid)
-            self.say(tid, "رزرو ثبت شد. هزینه را در گیم‌سنتر پرداخت کنید.\n\n" + self.describe(r), MENU)
-            for a in self.admins:
-                self.admin_api("sendMessage", chat_id=a, text=f"رزرو جدید\n{user['full_name']} {user['phone']}\n{self.describe(r)}\nمبلغ برآوردی: {r['total_price']:,} تومان")
+            if value == "in_person":
+                self.say(tid, "رزرو ثبت شد. هزینه را در گیم‌سنتر پرداخت کنید.\n\n" + self.describe(r), MENU)
+                for a in self.admins:
+                    self.admin_api("sendMessage", chat_id=a, text=f"رزرو حضوری\n{user['full_name']} {user['phone']}\n{self.describe(r)}")
+                return
+            return self.say(tid, f"مبلغ {r['total_price']:,} تومان را به این کارت واریز کنید:\n{e.setting(self.db, 'card_number')}\n"
+                f"به نام {e.setting(self.db, 'card_name')}\n\nسپس تا {e.setting(self.db, 'hold_minutes')} دقیقه عکس یا PDF رسید را همین‌جا بفرستید.\nکد: {r['code']}", MENU)
+
+    def receipt(self, tid, user, m):
+        r, doc = self.waiting(user["id"]), m.get("document")
+        if not r:
+            raise e.BookingError("رزروی در انتظار رسید ندارید یا مهلت آن تمام شده است.")
+        if doc and (doc.get("mime_type") not in ("image/jpeg", "image/png", "application/pdf") or doc.get("file_size", 0) > 10_000_000):
+            raise e.BookingError("فقط JPG، PNG یا PDF تا ۱۰ مگابایت.")
+        e.submit_receipt(self.db, r["id"], user["id"], doc["file_id"] if doc else m["photo"][-1]["file_id"], self.clock())
+        self.say(tid, "رسید دریافت شد و در انتظار تأیید است.", MENU)
+        r = self.one("SELECT * FROM reservations WHERE id=?", r["id"])
+        for a in self.admins:
+            caption = f"{user['full_name']} {user['phone']}\n{self.describe(r)}"[:1024]
+            markup = keys([("تأیید", f"ok:{r['id']}"), ("رد", f"no:{r['id']}")])
+            if self.relay:
+                self.relay(a, r["receipt_file_id"], caption, markup)
+            else:
+                self.api("copyMessage", chat_id=a, from_chat_id=tid, message_id=m["message_id"], caption=caption, reply_markup=markup)
+
+    def decide(self, tid, rid, approve):
+        if tid not in self.admins:
+            return
+        e.review(self.db, rid, tid, approve, self.clock())
+        owner = self.one("SELECT u.telegram_id, r.code FROM reservations r JOIN users u ON u.id=r.user_id WHERE r.id=?", rid)
+        self.say(owner[0], f"پرداخت رزرو {owner[1]} تأیید شد." if approve else
+                 f"رسید رزرو {owner[1]} تأیید نشد. لطفاً رسید صحیح را دوباره بفرستید.")
+        if tid:  # 0 means the web panel
+            self.say(tid, f"{owner[1]}: {'تأیید شد' if approve else 'رد شد'}")
 
 def make_api(token):
     base = f"https://api.telegram.org/bot{token}/"
@@ -182,6 +227,30 @@ def make_api(token):
         except OSError as err:  # never log the URL: it holds the token
             print(method, "failed:", err)
     return api
+
+def make_relay(api, token, admin_token):
+    """Copy a receipt from the customer bot to the admin bot (file ids differ between bots)."""
+    def relay(chat, file_id, caption, markup=None):
+        info = api("getFile", file_id=file_id)
+        if not info:
+            return False
+        name = "receipt." + info["file_path"].rsplit(".", 1)[-1]
+        boundary = uuid.uuid4().hex
+        fields = {"chat_id": chat, "caption": caption, "reply_markup": json.dumps(markup or {"inline_keyboard": []})}
+        body = "".join(f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in fields.items()).encode()
+        try:
+            with urllib.request.urlopen(f"https://api.telegram.org/file/bot{token}/{info['file_path']}", timeout=40) as res:
+                data = res.read()
+            body += (f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{name}"\r\n'
+                     "Content-Type: application/octet-stream\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+            req = urllib.request.Request(f"https://api.telegram.org/bot{admin_token}/sendDocument", body,
+                                         {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            urllib.request.urlopen(req, timeout=60).close()
+            return True
+        except OSError as err:
+            print("receipt relay failed:", err)
+            return False
+    return relay
 
 def poll(api, handle):
     offset = 0
@@ -204,7 +273,7 @@ def main():
     api = make_api(token)
     db = e.connect(os.environ.get("DB_PATH", "gamecenter.db"))
     e.setup(db)
-    bot = Bot(db, api, admin_ids(), admin_api=make_api(admin_token))
+    bot = Bot(db, api, admin_ids(), admin_api=make_api(admin_token), relay=make_relay(api, token, admin_token))
     poll(api, bot.handle)
 
 if __name__ == "__main__":

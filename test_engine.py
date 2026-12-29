@@ -15,8 +15,8 @@ class T(unittest.TestCase):
         self.db.execute("INSERT INTO users VALUES(1,111,'تست','09120000000')")
     def ids(self, *names):
         return [self.db.execute("SELECT id FROM games WHERE normalized=?", (e.norm(n),)).fetchone()[0] for n in names]
-    def book(self, start, minutes=120, db=None, now=NOW):
-        return e.book(db or self.db, 1, 1, self.ids("FC 27"), DAY, start, minutes, now)
+    def book(self, start, minutes=120, method="in_person", db=None, now=NOW):
+        return e.book(db or self.db, 1, 1, self.ids("FC 27"), DAY, start, minutes, method, now)
     def row(self, rid): return self.db.execute("SELECT * FROM reservations WHERE id=?", (rid,)).fetchone()
 
     def test_matching(self):
@@ -25,7 +25,7 @@ class T(unittest.TestCase):
         self.assertEqual(e.compatible(self.db, self.ids("GTA V", "Minecraft")), [])
     def test_across_midnight_and_closing(self):
         s = e.slots(self.db, 1, DAY, 120, NOW)
-        self.assertEqual(s[-1], at(3, d=DAY + timedelta(1)))
+        self.assertEqual(s[-1], at(1, d=DAY + timedelta(1)))
         rid = self.book(at(23))
         self.assertNotIn(at(0, 30, DAY + timedelta(1)), e.slots(self.db, 1, DAY, 60, NOW))
         self.assertEqual(self.row(rid)["operating_day"], "2026-12-29")
@@ -42,24 +42,27 @@ class T(unittest.TestCase):
         results, games = [], self.ids("FC 27")
         def go():
             db = e.connect(self.path)
-            try: results.append(e.book(db, 1, 1, games, DAY, at(18), 120, NOW))
+            try: results.append(e.book(db, 1, 1, games, DAY, at(18), 120, "in_person", NOW))
             except e.BookingError: results.append(None)
             finally: db.close()
         threads = [threading.Thread(target=go) for _ in range(8)]
         for t in threads: t.start()
         for t in threads: t.join()
         self.assertEqual((len(results), sum(r is not None for r in results)), (8, 1))
-    def test_block(self):
+    def test_payment_flow(self):
+        rid = self.book(at(18), method="bank_transfer")
+        with self.assertRaises(e.BookingError): e.submit_receipt(self.db, rid, 2, "f", NOW)
+        e.submit_receipt(self.db, rid, 1, "f", NOW)
+        e.review(self.db, rid, 1, False, NOW, "ناخوانا")
+        e.submit_receipt(self.db, rid, 1, "f2", NOW)
+        e.review(self.db, rid, 1, True, NOW)
+        self.assertEqual((self.row(rid)["payment_status"], self.row(rid)["status"]), ("paid", "confirmed"))
+    def test_hold_expiry_and_block(self):
+        self.book(at(18), method="bank_transfer")
+        self.book(at(18), now=NOW + timedelta(hours=1))
         self.db.execute("INSERT INTO blocked_slots(console_id,start_utc,end_utc) VALUES(1,?,?)",
                         (e.stamp(at(9)), e.stamp(at(10))))
         self.assertNotIn(at(9), e.slots(self.db, 1, DAY, 60, NOW))
-    def test_gta6_price_and_late_closing(self):
-        gta = self.ids("GTA VI")
-        self.assertEqual((e.rate(self.db, 1, 1, gta), e.rate(self.db, 1, 2, gta)), (200000, 250000))
-        late = e.slots(self.db, 1, DAY, 120, NOW)[-1]
-        self.assertEqual(late, at(3, d=DAY + timedelta(1)))
-        self.book(late)
-        self.assertNotIn(at(4, d=DAY + timedelta(1)), e.slots(self.db, 1, DAY, 60, NOW))
     def test_phone_and_aliases(self):
         self.assertEqual(e.phone("+98 ۹۱۲ 000 0000"), "09120000000")
         with self.assertRaises(e.BookingError): e.phone("12345")
